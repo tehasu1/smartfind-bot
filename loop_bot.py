@@ -19,18 +19,13 @@ PUSHOVER_TOKEN = os.getenv("PUSHOVER_TOKEN")
 
 # --- 🎛️ CONTROL PANEL ---
 AUTO_ACCEPT_ENABLED = True 
-ENABLE_24H_RULE = True # ⚠️ TRAINING WHEELS OFF 
+ENABLE_24H_RULE = False # ⚠️ TRAINING WHEELS OFF (Aggressive last-minute grabbing)
 
 # 3. HARD BLACKOUT SETTINGS 🚫
 MANUAL_BLACKOUT_DATES = [
-    # Arizona November 9 - 13
-    "11/06/2026", "11/09/2026", "11/10/2026", "11/11/2026", "11/12/2026", "11/13/2026"
-    # October 3 - 11
-    "10/03/2026", "10/04/2026", "10/05/2026", "10/06/2026",
-    "10/07/2026", "10/08/2026", "10/09/2026", "10/10/2026", "10/11/2026",
-    # October 18 - 28
-    "10/18/2026", "10/19/2026", "10/20/2026", "10/21/2026", "10/22/2026",
-    "10/23/2026", "10/24/2026", "10/25/2026", "10/26/2026", "10/27/2026", "10/28/2026"
+    "11/04/2026", 
+    "11/06/2026", "11/09/2026", "11/10/2026", "11/11/2026", "11/12/2026",
+    "11/13/2026"
 ]
 BLACKOUT_RANGE_START = None
 BLACKOUT_RANGE_END   = None
@@ -115,12 +110,13 @@ def attempt_auto_accept(page, row_element, job_details):
     print(f"   ⚔️ ENGAGING COMBAT MODE...")
     
     try:
-        max_loops = 15 
+        max_loops = 15 # ~45 seconds of persistent fighting
         loop_count = 0
         
         while loop_count < max_loops:
             loop_count += 1
             
+            # 1. Proven Icon-Clicking Logic
             try:
                 print(f"      👉 [Attempt {loop_count}] Clicking Accept icon...")
                 accept_cell = row_element.locator("td").last
@@ -135,6 +131,7 @@ def attempt_auto_accept(page, row_element, job_details):
                 time.sleep(1)
                 continue
 
+            # 2. Wait for the Custom Modal to appear
             try:
                 print("      ⏳ Checking for Confirm Modal...")
                 confirm_btn = page.locator("button:has-text('Confirm')").first
@@ -143,6 +140,7 @@ def attempt_auto_accept(page, row_element, job_details):
                 print("      👉 Modal found! Clicking Confirm...")
                 confirm_btn.click(force=True)
                 
+                # 3. Smarter Victory Detection
                 print("      🧘 Waiting for server success banner (up to 20s)...")
                 for _ in range(20):
                     try:
@@ -199,7 +197,7 @@ def parse_row_to_clean_string(row_element):
             duration = (t2 - t1).total_seconds() / 3600.0
             if duration < 0: 
                 duration += 24.0
-                time_display = f"{time_matches[0].strip()} - {time_matches[-1].strip()}"
+            time_display = f"{time_matches[0].strip()} - {time_matches[-1].strip()}"
         except:
             duration = 0.0
     elif len(time_matches) == 1:
@@ -308,6 +306,10 @@ def run_check(known_jobs):
                     try:
                         job_dt_check = datetime.strptime(job_date_str, "%m/%d/%Y")
                         
+                        # 🚫 TUESDAY BLACKOUT
+                        if job_dt_check.weekday() == 1:
+                            continue
+                            
                     except:
                         pass
                     
@@ -367,7 +369,7 @@ def run_check(known_jobs):
 
 if __name__ == "__main__":
     known_jobs = set()
-    print("🤖 Bot Active. FEATURES: MAY-23-CUTOFF-ACTIVE | 24H-RULE-OFF")
+    print("🤖 Bot Active. FEATURES: NOVEMBER-BLACKOUTS-FINAL")
     while True:
         run_check(known_jobs)
         time.sleep(60)
