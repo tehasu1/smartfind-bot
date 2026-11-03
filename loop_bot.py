@@ -489,5 +489,3 @@ if __name__ == "__main__":
     # Start FastAPI web dashboard on main thread
     port = int(os.getenv("PORT", 8080))
     uvicorn.run(app, host="0.0.0.0", port=port)
-
-```
