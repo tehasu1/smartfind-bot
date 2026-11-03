@@ -1,2 +1,5 @@
+fastapi
+uvicorn
 playwright
 python-dotenv
+upstash-redis
