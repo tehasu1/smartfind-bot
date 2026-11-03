@@ -1,11 +1,3 @@
-Here is your complete, updated `loop_bot.py` script.
-
-It preserves **all** of your original logic (login, targeted high schools, Pushover alerts, combat mode auto-accept, time parsing, and day-of-week blackouts) while seamlessly wrapping it with:
-
-1. **Upstash Redis integration** (to read your live dashboard settings instantly).
-2. **The FastAPI Web Dashboard** running on a background thread so you can toggle Combat Mode and manage blackout dates from your browser without ever restarting or taking your bot offline.
-
-```python
 import os
 import time
 import http.client
