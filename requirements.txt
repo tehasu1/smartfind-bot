@@ -3,3 +3,4 @@ uvicorn
 playwright
 python-dotenv
 upstash-redis
+python-multipart
