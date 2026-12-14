@@ -9,6 +9,7 @@ SmartFind Bot (loop_bot.py)
 import os
 import re
 import ssl
+import json
 import time
 import secrets
 import threading
@@ -59,6 +60,7 @@ AVAILABLE_URL = "https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jo
 AUTO_ACCEPT_ENABLED = True
 RETRY_LOST_FIGHTS = False      # True = try again on later scans if a fight is lost but the job is still listed
 CYCLE_SLEEP_SECONDS = 60
+KNOWN_JOBS_REDIS_KEY = "known_jobs_v1"
 
 # Permanent blackout dates (MM/DD/YYYY). Day-to-day dates are set on the dashboard instead.
 MANUAL_BLACKOUT_DATES = []
@@ -99,6 +101,7 @@ else:
 
 _local_store = dict(DEFAULTS)
 _last_good = dict(DEFAULTS)
+_memory_known_jobs = set()
 
 
 def _read_setting(key):
@@ -130,6 +133,29 @@ def save_settings(combat, notify_all, blackouts):
             db.set(key, value)
     else:
         _local_store.update(values)
+
+
+def load_known_jobs():
+    if db:
+        try:
+            raw = db.get(KNOWN_JOBS_REDIS_KEY)
+            if raw:
+                parsed = json.loads(raw) if isinstance(raw, str) else raw
+                if isinstance(parsed, list):
+                    return set(str(x) for x in parsed)
+        except Exception as e:
+            print(f"   ⚠️ Could not load known_jobs from Redis: {e}")
+    return set(_memory_known_jobs)
+
+
+def save_known_jobs(known_set):
+    global _memory_known_jobs
+    _memory_known_jobs = set(known_set)
+    if db:
+        try:
+            db.set(KNOWN_JOBS_REDIS_KEY, json.dumps(sorted(known_set)), ex=86400)
+        except Exception as e:
+            print(f"   ⚠️ Could not save known_jobs to Redis: {e}")
 
 
 def normalize_dates(text):
@@ -509,6 +535,24 @@ def do_login(page):
     return False
 
 
+def ensure_available_jobs_page(page):
+    """Navigates to Available Jobs and confirms URL/view is not stuck on Active Jobs."""
+    page.goto(AVAILABLE_URL, wait_until="domcontentloaded", timeout=60000)
+    for _ in range(15):
+        if "/jobs/available" in page.url.lower():
+            break
+        time.sleep(1)
+    if "/jobs/active" in page.url.lower():
+        try:
+            avail_link = page.locator("a[href*='/jobs/available'], button:has-text('Available Jobs')").first
+            if avail_link.is_visible():
+                avail_link.click(timeout=3000)
+                time.sleep(2)
+        except Exception:
+            pass
+    return "/jobs/available" in page.url.lower()
+
+
 def wait_for_jobs_page(page, timeout=25):
     """Returns 'empty', 'rows', or 'unknown' once the jobs page has rendered."""
     for _ in range(timeout):
@@ -530,7 +574,6 @@ def wait_for_jobs_page(page, timeout=25):
 def run_check(known_jobs):
     global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS
 
-    # Fetch live settings at the start of every cycle
     enforce_24h, notify_all, dynamic_blackouts = get_config()
     now = now_pacific()
 
@@ -585,24 +628,32 @@ def run_check(known_jobs):
                   f"({len(dynamic_blackouts)} dashboard, {from_page} found on Active Jobs page)")
 
             # ---- Available jobs ----
-            page.goto(AVAILABLE_URL, wait_until="domcontentloaded", timeout=60000)
+            on_avail = ensure_available_jobs_page(page)
             state = wait_for_jobs_page(page)
             time.sleep(3)
 
+            if not on_avail:
+                print(f"   ⚠️ Expected /jobs/available but ended up on {page.url}; skipping scan to avoid reading active jobs.")
+                STATE["last_result"] = "skipped (not on available jobs)"
+                return
+
             if state == "empty":
                 known_jobs.clear()
+                save_known_jobs(known_jobs)
                 STATE["last_result"] = "no jobs available"
                 CONSECUTIVE_ERRORS = 0
                 print("   📭 No jobs available.")
                 return
 
             jobs = []
+            seen_in_scan = set()
             for row in page.locator("tr").all():
                 try:
                     msg, date_str, duration = parse_row_to_clean_string(row)
                 except Exception:
                     continue
-                if msg:
+                if msg and msg not in seen_in_scan:
+                    seen_in_scan.add(msg)
                     jobs.append({"msg": msg, "date": date_str, "duration": duration})
 
             if not jobs:
@@ -625,6 +676,7 @@ def run_check(known_jobs):
             current = {j["msg"] for j in jobs}
             known_jobs.intersection_update(current)
             known_jobs.update(current)
+            save_known_jobs(known_jobs)
 
             # 2) Fight only for jobs that meet your parameters
             retry = set()
@@ -648,7 +700,9 @@ def run_check(known_jobs):
                     else:
                         send_push(f"🔴 COMBAT CRASHED:\n{j['msg']}\n{result}")
 
-            known_jobs.difference_update(retry)
+            if retry:
+                known_jobs.difference_update(retry)
+                save_known_jobs(known_jobs)
 
             STATE["last_result"] = f"{len(jobs)} jobs on page, {len(new_jobs)} new"
             CONSECUTIVE_ERRORS = 0
@@ -673,7 +727,7 @@ def run_check(known_jobs):
 # 🧵 BACKGROUND BOT THREAD & SERVER START
 # ==========================================
 def run_bot_loop():
-    known_jobs = set()
+    known_jobs = load_known_jobs()
     print("🤖 Bot Active. FEATURES: ALL-JOB ALERTS + COMBAT ALERTS + DASHBOARD TOGGLES")
 
     missing = [name for name, value in [
