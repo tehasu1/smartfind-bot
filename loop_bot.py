@@ -1,16 +1,42 @@
+"""
+SmartFind Bot (loop_bot.py)
+
+- Scans SmartFind every ~minute and sends a push for every NEW job (toggle on dashboard)
+- Fights (auto-accepts) only jobs that meet your parameters, with a separate push
+- Web dashboard (password protected) to change settings live, stored in Upstash Redis
+- /status page shows when the last scan ran
+"""
 import os
+import re
+import ssl
 import time
+import secrets
+import threading
 import http.client
 import urllib.parse
-import ssl
-import re
-import threading
+from datetime import datetime, timedelta
+from html import escape
+
 import uvicorn
-from fastapi import FastAPI, Form
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, Form, Depends, HTTPException
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from dotenv import load_dotenv
 from playwright.sync_api import sync_playwright
-from datetime import datetime, timedelta
+
+try:
+    from zoneinfo import ZoneInfo
+    PACIFIC = ZoneInfo("America/Los_Angeles")
+except Exception:
+    PACIFIC = None
+
+
+def now_pacific():
+    """Current Pacific time as a naive datetime (handles PST/PDT)."""
+    if PACIFIC:
+        return datetime.now(PACIFIC).replace(tzinfo=None)
+    return datetime.utcnow() - timedelta(hours=8)
+
 
 # ==========================================
 # ⚙️ CONFIGURATION & ENVIRONMENT
@@ -20,64 +46,129 @@ SF_USERNAME = os.getenv("SF_USERNAME")
 SF_PASSWORD = os.getenv("SF_PASSWORD")
 PUSHOVER_USER = os.getenv("PUSHOVER_USER")
 PUSHOVER_TOKEN = os.getenv("PUSHOVER_TOKEN")
+DASH_PASSWORD = os.getenv("DASH_PASSWORD", "")
 
-# --- REDIS CONFIG FOR WEB DASHBOARD ---
 REDIS_URL = os.getenv("UPSTASH_REDIS_REST_URL")
 REDIS_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN")
 
-if REDIS_URL and REDIS_TOKEN:
-    from upstash_redis import Redis
-    db = Redis(url=REDIS_URL, token=REDIS_TOKEN)
-else:
-    db = None
-    _local_store = {"combat_mode": "False", "blackout_dates": "11/04/2026, 11/05/2026, 11/06/2026, 11/09/2026, 11/10/2026, 11/11/2026, 11/12/2026, 11/13/2026"}
+LOGIN_URL = "https://westcontracosta.eschoolsolutions.com/logOnInitAction.do"
+ACTIVE_URL = "https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jobs/active"
+AVAILABLE_URL = "https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jobs/available"
 
-def get_config():
-    """Fetches live settings from Upstash Redis or falls back to defaults."""
-    if db:
-        combat = db.get("combat_mode") or "False"
-        blackouts = db.get("blackout_dates") or "11/04/2026, 11/05/2026, 11/06/2026, 11/09/2026, 11/10/2026, 11/11/2026, 11/12/2026, 11/13/2026"
-    else:
-        combat = _local_store["combat_mode"]
-        blackouts = _local_store["blackout_dates"]
-    
-    enable_24h = (str(combat).lower() == "true")
-    # Clean and split blackout string into a set/list of dates
-    dates_list = [d.strip() for d in str(blackouts).split(",") if d.strip()]
-    return enable_24h, dates_list
+# --- 🎛️ CONTROL PANEL (things you edit in code) ---
+AUTO_ACCEPT_ENABLED = True
+RETRY_LOST_FIGHTS = False      # True = try again on later scans if a fight is lost but the job is still listed
+CYCLE_SLEEP_SECONDS = 60
 
-# --- 🎛️ CONTROL PANEL DEFAULTS ---
-AUTO_ACCEPT_ENABLED = True 
+# Permanent blackout dates (MM/DD/YYYY). Day-to-day dates are set on the dashboard instead.
+MANUAL_BLACKOUT_DATES = []
+NOTIFY_ONLY_DATES = []         # dates you want alerts for but never auto-accept
 
-MANUAL_BLACKOUT_DATES = [
-    "11/04/2026", "11/05/2026",
-    "11/06/2026", "11/09/2026", "11/10/2026", "11/11/2026", "11/12/2026",
-    "11/13/2026"
-]
-BLACKOUT_RANGE_START = None
-BLACKOUT_RANGE_END   = None
-NOTIFY_ONLY_DATES = []
-
+# Verify these match how SmartFind displays each school name.
 TARGET_HIGH_SCHOOLS = [
     "EL CERRITO",
     "RICHMOND HIGH",
     "PINOLE",
     "KENNEDY",
     "DE ANZA",
-    "HERCULES HIGH"
+    "HERCULES HIGH",
 ]
+# Jobs containing these words are NOT treated as target schools
+# (stops "Pinole Middle" / "Kennedy Elementary" from matching).
+# Exception: middle school SP ED jobs, which are always targets.
+EXCLUDE_KEYWORDS = ["ELEMENTARY", "MIDDLE", "K-8"]
 
-AUTO_ACCEPT_MIN_HOURS = 4.5    
-AUTO_ACCEPT_MAX_HOURS = 9.0    
-NOTIFICATION_MIN_HOURS = 4.5   
+AUTO_ACCEPT_MIN_HOURS = 4.5
+AUTO_ACCEPT_MAX_HOURS = 9.0
 
 LOGIN_FAIL_COUNT = 0
+CONSECUTIVE_ERRORS = 0
 LAST_HEARTBEAT_DATE = None
+STATE = {"last_scan": "never", "last_result": "not run yet"}
+
+# ==========================================
+# 🗄️ LIVE SETTINGS (Upstash Redis, or memory if not configured)
+# ==========================================
+DEFAULTS = {"combat_mode": "False", "notify_all": "True", "blackout_dates": ""}
+
+if REDIS_URL and REDIS_TOKEN:
+    from upstash_redis import Redis
+    db = Redis(url=REDIS_URL, token=REDIS_TOKEN)
+else:
+    db = None
+
+_local_store = dict(DEFAULTS)
+_last_good = dict(DEFAULTS)
+
+
+def _read_setting(key):
+    if db:
+        value = db.get(key)
+        return DEFAULTS[key] if value is None else str(value)
+    return _local_store[key]
+
+
+def get_config():
+    """Returns (enforce_24h, notify_all_jobs, blackout_dates_list)."""
+    global _last_good
+    try:
+        cfg = {k: _read_setting(k) for k in DEFAULTS}
+        _last_good = cfg
+    except Exception as e:
+        print(f"⚠️ Settings read failed, using last known settings: {e}")
+        cfg = _last_good
+    enforce_24h = cfg["combat_mode"].strip().lower() == "true"
+    notify_all = cfg["notify_all"].strip().lower() == "true"
+    dates = [d.strip() for d in cfg["blackout_dates"].split(",") if d.strip()]
+    return enforce_24h, notify_all, dates
+
+
+def save_settings(combat, notify_all, blackouts):
+    values = {"combat_mode": combat, "notify_all": notify_all, "blackout_dates": blackouts}
+    if db:
+        for key, value in values.items():
+            db.set(key, value)
+    else:
+        _local_store.update(values)
+
+
+def normalize_dates(text):
+    """Cleans user input into 'MM/DD/YYYY, MM/DD/YYYY' (pads 12/5/2026 -> 12/05/2026)."""
+    out = []
+    for token in re.split(r"[,\s;]+", text or ""):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            d = datetime.strptime(token, "%m/%d/%Y").strftime("%m/%d/%Y")
+        except ValueError:
+            print(f"⚠️ Ignoring invalid blackout date: {token}")
+            continue
+        if d not in out:
+            out.append(d)
+    return ", ".join(out)
+
 
 # ==========================================
 # 🌐 FASTAPI WEB DASHBOARD
 # ==========================================
 app = FastAPI()
+security = HTTPBasic()
+
+
+def require_auth(creds: HTTPBasicCredentials = Depends(security)):
+    if not DASH_PASSWORD:
+        raise HTTPException(
+            status_code=503,
+            detail="Set DASH_PASSWORD in Railway Variables to use the dashboard.",
+        )
+    if not secrets.compare_digest(creds.password.encode(), DASH_PASSWORD.encode()):
+        raise HTTPException(
+            status_code=401,
+            detail="Wrong password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -94,50 +185,73 @@ HTML_TEMPLATE = """
         button { margin-top: 2rem; width: 100%; background: #0284c7; color: white; border: none; padding: 0.75rem; border-radius: 6px; font-size: 1rem; font-weight: bold; cursor: pointer; }
         button:hover { background: #0369a1; }
         .note { font-size: 0.85rem; color: #64748b; margin-top: 0.5rem; }
+        .status { font-size: 0.85rem; color: #94a3b8; margin-top: 1.5rem; border-top: 1px solid #334155; padding-top: 1rem; }
     </style>
 </head>
 <body>
     <div class="card">
         <h2>Sub Bot Control Center</h2>
         <form method="POST" action="/update">
-            <label for="combat">Combat Mode (24-Hour Rule Override)</label>
+            <label for="combat">24-Hour Rule</label>
             <select name="combat" id="combat">
-                <option value="False" SELECTED_OFF>OFF (Standard 24h Safety)</option>
-                <option value="True" SELECTED_ON>ON (Aggressive Grab All)</option>
+                <option value="False" {{C_OFF}}>OFF: accept anything, including same-day</option>
+                <option value="True" {{C_ON}}>ON: only accept jobs 24h+ away</option>
             </select>
-            <div class="note">When ON, the bot ignores the 24-hour restriction window.</div>
+            <div class="note">When ON, the bot will not auto-accept jobs inside the 24-hour window.</div>
 
-            <label for="blackouts">Blackout Dates (Comma separated)</label>
-            <input type="text" name="blackouts" id="blackouts" value="BLACKOUT_VAL" placeholder="11/04/2026, 11/15/2026">
+            <label for="notify_all">All-Jobs Notifications</label>
+            <select name="notify_all" id="notify_all">
+                <option value="True" {{N_ON}}>ON: alert me to every new job</option>
+                <option value="False" {{N_OFF}}>OFF: only combat alerts</option>
+            </select>
+            <div class="note">Combat mode alerts always send, whatever this is set to.</div>
+
+            <label for="blackouts">Blackout Dates (comma separated)</label>
+            <input type="text" name="blackouts" id="blackouts" value="{{BLACKOUTS}}" placeholder="12/15/2026, 12/16/2026">
             <div class="note">Format: MM/DD/YYYY</div>
 
             <button type="submit">Save Changes</button>
         </form>
+        <div class="status">{{STATUS}}</div>
     </div>
 </body>
 </html>
 """
 
-@app.get("/", response_class=HTMLResponse)
-def index():
-    enable_24h, dates_list = get_config()
-    blackout_str = ", ".join(dates_list)
-    
-    rendered = HTML_TEMPLATE.replace("SELECTED_OFF", "selected" if not enable_24h else "")
-    rendered = rendered.replace("SELECTED_ON", "selected" if enable_24h else "")
-    rendered = rendered.replace("BLACKOUT_VAL", blackout_str)
-    return rendered
 
-@app.post("/update", response_class=HTMLResponse)
-def update_settings(combat: str = Form(...), blackouts: str = Form(...)):
-    if db:
-        db.set("combat_mode", combat)
-        db.set("blackout_dates", blackouts)
-    else:
-        _local_store["combat_mode"] = combat
-        _local_store["blackout_dates"] = blackouts
-    
-    return index()
+def render_dashboard():
+    enforce_24h, notify_all, dates = get_config()
+    page = HTML_TEMPLATE
+    page = page.replace("{{C_OFF}}", "" if enforce_24h else "selected")
+    page = page.replace("{{C_ON}}", "selected" if enforce_24h else "")
+    page = page.replace("{{N_OFF}}", "" if notify_all else "selected")
+    page = page.replace("{{N_ON}}", "selected" if notify_all else "")
+    page = page.replace("{{BLACKOUTS}}", escape(", ".join(dates), quote=True))
+    page = page.replace(
+        "{{STATUS}}",
+        escape(f"Last scan: {STATE['last_scan']} · {STATE['last_result']}"),
+    )
+    return page
+
+
+@app.get("/", response_class=HTMLResponse, dependencies=[Depends(require_auth)])
+def index():
+    return render_dashboard()
+
+
+@app.post("/update", dependencies=[Depends(require_auth)])
+def update_settings(
+    combat: str = Form("False"),
+    notify_all: str = Form("True"),
+    blackouts: str = Form(""),
+):
+    save_settings(combat, notify_all, normalize_dates(blackouts))
+    return RedirectResponse("/", status_code=303)
+
+
+@app.get("/status", response_class=PlainTextResponse, dependencies=[Depends(require_auth)])
+def status():
+    return f"Last scan: {STATE['last_scan']}\nResult: {STATE['last_result']}\n"
 
 
 # ==========================================
@@ -146,138 +260,118 @@ def update_settings(combat: str = Form(...), blackouts: str = Form(...)):
 def send_push(message, title="SmartFind Bot"):
     try:
         context = ssl._create_unverified_context()
-        conn = http.client.HTTPSConnection("api.pushover.net:443", context=context)
+        conn = http.client.HTTPSConnection("api.pushover.net:443", context=context, timeout=15)
         payload = urllib.parse.urlencode({
             "token": PUSHOVER_TOKEN,
             "user": PUSHOVER_USER,
-            "message": message,
-            "title": title
+            "message": message[:1000],
+            "title": title,
         })
-        conn.request("POST", "/1/messages.json", payload, {"Content-type": "application/x-www-form-urlencoded"})
-        conn.getresponse()
-    except:
-        pass
+        conn.request("POST", "/1/messages.json", payload,
+                     {"Content-type": "application/x-www-form-urlencoded"})
+        resp = conn.getresponse()
+        if resp.status != 200:
+            print(f"   ⚠️ Pushover returned {resp.status}: {resp.read()[:200]}")
+    except Exception as e:
+        print(f"   ⚠️ Push failed: {e}")
+
+
+def send_push_chunked(header, lines, limit=900):
+    """Pushover caps messages at ~1024 chars, so split long lists."""
+    chunk = header
+    for line in lines:
+        if len(chunk) + len(line) + 1 > limit:
+            send_push(chunk)
+            chunk = header + " (cont.)"
+        chunk += "\n" + line
+    send_push(chunk)
+
 
 # ==========================================
 # 🛡️ RULES & LOGIC
 # ==========================================
 def is_target_school(clean_msg):
     msg_upper = clean_msg.upper()
-    if any(hs in msg_upper for hs in TARGET_HIGH_SCHOOLS):
-        return True
     if "MIDDLE" in msg_upper and "SP ED" in msg_upper:
         return True
-    return False
+    if any(word in msg_upper for word in EXCLUDE_KEYWORDS):
+        return False
+    return any(school in msg_upper for school in TARGET_HIGH_SCHOOLS)
 
-def check_24h_rule(job_date_str, enable_24h_setting):
-    if not enable_24h_setting:
-        return True 
+
+def check_24h_rule(job_date_str, enforce_24h):
+    """True = OK to auto-accept."""
+    if not enforce_24h:
+        return True
     try:
         job_dt = datetime.strptime(job_date_str, "%m/%d/%Y")
-        now_pst = datetime.utcnow() - timedelta(hours=8)
-        if (job_dt - now_pst).total_seconds() < 86400:
+        if (job_dt - now_pacific()).total_seconds() < 86400:
             return False
-        return True 
-    except:
+        return True
+    except Exception:
         return False
 
-def get_active_dates(page, dynamic_blackouts):
-    blocked_dates = set(dynamic_blackouts)
-    for date in MANUAL_BLACKOUT_DATES:
-        blocked_dates.add(date)
+
+def combat_skip_reason(job, blocked_dates, enforce_24h):
+    """None = fight for it. Otherwise a short reason it is notify-only."""
+    date_str, duration, msg = job["date"], job["duration"], job["msg"]
+    if date_str in blocked_dates:
+        return "blackout date"
     try:
-        page.goto("https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jobs/active", wait_until="networkidle")
+        if datetime.strptime(date_str, "%m/%d/%Y").weekday() == 1:
+            return "Tuesday"
+    except ValueError:
+        return "unreadable date"
+    if not is_target_school(msg):
+        return "not a target school"
+    if duration > AUTO_ACCEPT_MAX_HOURS:
+        return "too long"
+    if duration < AUTO_ACCEPT_MIN_HOURS:
+        return "too short"
+    if date_str in NOTIFY_ONLY_DATES:
+        return "notify-only date"
+    if not check_24h_rule(date_str, enforce_24h):
+        return "inside 24h rule"
+    return None
+
+
+def get_active_dates(page, dynamic_blackouts):
+    """Dates you can't take: manual + dashboard blackouts + dates of jobs you already hold."""
+    blocked = set(dynamic_blackouts) | set(MANUAL_BLACKOUT_DATES)
+    from_page = 0
+    try:
+        try:
+            page.goto(ACTIVE_URL, wait_until="networkidle", timeout=30000)
+        except Exception:
+            print("   ⚠️ Active jobs page was slow; reading it anyway.")
         time.sleep(3)
-        content = page.content()
-        found_dates = re.findall(r'\d{2}/\d{2}/\d{4}', content)
-        for date in found_dates:
-            blocked_dates.add(date)
-    except:
-        pass
-    return blocked_dates
+        found = set(re.findall(r"\d{2}/\d{2}/\d{4}", page.content()))
+        from_page = len(found)
+        blocked |= found
+    except Exception as e:
+        print(f"   ⚠️ Could not read active jobs page: {e}")
+    return blocked, from_page
+
 
 # ==========================================
 # 🤖 BROWSER ACTIONS
 # ==========================================
-def attempt_auto_accept(page, row_element, job_details):
-    print(f"   ⚔️ ENGAGING COMBAT MODE...")
-    
-    try:
-        max_loops = 15 # ~45 seconds of persistent fighting
-        loop_count = 0
-        
-        while loop_count < max_loops:
-            loop_count += 1
-            
-            # 1. Proven Icon-Clicking Logic
-            try:
-                print(f"      👉 [Attempt {loop_count}] Clicking Accept icon...")
-                accept_cell = row_element.locator("td").last
-                icon = accept_cell.locator("svg, i, span, img, a, button").first
-                
-                if icon.is_visible():
-                    icon.click(force=True, timeout=2000)
-                else:
-                    accept_cell.click(force=True, timeout=2000)
-            except Exception as e:
-                print("      ⚠️ Failed to click the Accept column. Retrying...")
-                time.sleep(1)
-                continue
-
-            # 2. Wait for the Custom Modal to appear
-            try:
-                print("      ⏳ Checking for Confirm Modal...")
-                confirm_btn = page.locator("button:has-text('Confirm')").first
-                confirm_btn.wait_for(state="visible", timeout=3000) 
-                
-                print("      👉 Modal found! Clicking Confirm...")
-                confirm_btn.click(force=True)
-                
-                # 3. Smarter Victory Detection
-                print("      🧘 Waiting for server success banner (up to 20s)...")
-                for _ in range(20):
-                    try:
-                        page_text = page.locator("body").inner_text().lower()
-                        if "success" in page_text or "successfully accepted" in page_text or "job number" in page_text:
-                            print("      ✨ SUCCESS! Found confirmation message on page.")
-                            return "WON"
-                    except:
-                        pass
-                    
-                    if not row_element.is_visible():
-                        print("      ✨ SUCCESS! The job row disappeared.")
-                        return "WON"
-                        
-                    time.sleep(1)
-
-                print("      ❌ The job row never disappeared.")
-                return "LOST"
-                
-            except Exception as e:
-                print("      ⚠️ Modal blocked (Job likely 'Under Review'). Retrying loop...")
-                time.sleep(1) 
-                continue
-
-        print("      ❌ Max attempts reached. The job is permanently gone or locked.")
-        return "LOST"
-
-    except Exception as fatal_error:
-        print(f"      🔴 FATAL COMBAT CRASH: {fatal_error}")
-        return f"CRASH: {fatal_error}"
-
 def parse_row_to_clean_string(row_element):
-    if not row_element.is_visible(): return None, None, 0
-    text_list = row_element.inner_text().split('\n')
+    if not row_element.is_visible():
+        return None, None, 0
+    text_list = row_element.inner_text().split("\n")
     clean_items = [item.strip() for item in text_list if item.strip()]
     clean_items = [x for x in clean_items if x not in ["Decline", "Accept", "Details", "Select"]]
-    if not clean_items: return None, None, 0
+    if not clean_items:
+        return None, None, 0
     full_string = " ".join(clean_items)
-    if not re.search(r'\d', full_string): return None, None, 0
+    if not re.search(r"\d", full_string):
+        return None, None, 0
 
-    date_match = re.search(r'\d{2}/\d{2}/\d{4}', full_string)
+    date_match = re.search(r"\d{2}/\d{2}/\d{4}", full_string)
     date_str = date_match.group(0) if date_match else "Unknown"
 
-    time_matches = re.findall(r'\d{1,2}:\d{2}\s?[aApP][mM]', full_string)
+    time_matches = re.findall(r"\d{1,2}:\d{2}\s?[aApP][mM]", full_string)
     time_display = ""
     duration = 0.0
 
@@ -286,21 +380,23 @@ def parse_row_to_clean_string(row_element):
             fmt = "%I:%M %p"
             t1 = datetime.strptime(time_matches[0].strip().upper(), fmt)
             t2 = datetime.strptime(time_matches[-1].strip().upper(), fmt)
-            
             duration = (t2 - t1).total_seconds() / 3600.0
-            if duration < 0: 
+            if duration < 0:
                 duration += 24.0
             time_display = f"{time_matches[0].strip()} - {time_matches[-1].strip()}"
-        except:
+        except Exception:
             duration = 0.0
     elif len(time_matches) == 1:
         time_display = time_matches[0]
 
     content_items = []
     for x in clean_items:
-        if date_str in x: continue
-        if x in time_matches: continue
-        if x in ["Wednesday", "Thursday", "Friday", "Monday", "Tuesday", "Saturday", "Sunday"]: continue
+        if date_str in x:
+            continue
+        if x in time_matches:
+            continue
+        if x in ["Wednesday", "Thursday", "Friday", "Monday", "Tuesday", "Saturday", "Sunday"]:
+            continue
         content_items.append(x)
 
     formatted_msg = f"📅 {date_str}"
@@ -311,173 +407,299 @@ def parse_row_to_clean_string(row_element):
 
     return formatted_msg, date_str, duration
 
+
+def find_row(page, msg):
+    """Re-locates a job's row by its text, so we never click a row that shifted position."""
+    try:
+        for row in page.locator("tr").all():
+            try:
+                row_msg, _, _ = parse_row_to_clean_string(row)
+            except Exception:
+                continue
+            if row_msg == msg:
+                return row
+    except Exception:
+        pass
+    return None
+
+
+def attempt_auto_accept(page, job_msg):
+    print("   ⚔️ ENGAGING COMBAT MODE...")
+    try:
+        for attempt in range(1, 16):
+            row = find_row(page, job_msg)
+            if row is None:
+                print("      ❌ Job is no longer on the page.")
+                return "LOST"
+
+            try:
+                print(f"      👉 [Attempt {attempt}] Clicking Accept icon...")
+                accept_cell = row.locator("td").last
+                icon = accept_cell.locator("svg, i, span, img, a, button").first
+                if icon.is_visible():
+                    icon.click(force=True, timeout=2000)
+                else:
+                    accept_cell.click(force=True, timeout=2000)
+            except Exception:
+                print("      ⚠️ Failed to click the Accept column. Retrying...")
+                time.sleep(1)
+                continue
+
+            try:
+                print("      ⏳ Checking for Confirm Modal...")
+                confirm_btn = page.locator("button:has-text('Confirm')").first
+                confirm_btn.wait_for(state="visible", timeout=3000)
+
+                print("      👉 Modal found! Clicking Confirm...")
+                confirm_btn.click(force=True)
+
+                print("      🧘 Waiting for server success banner (up to 20s)...")
+                for _ in range(20):
+                    try:
+                        page_text = page.locator("body").inner_text().lower()
+                        if "success" in page_text or "successfully accepted" in page_text or "job number" in page_text:
+                            print("      ✨ SUCCESS! Found confirmation message on page.")
+                            return "WON"
+                    except Exception:
+                        pass
+
+                    if find_row(page, job_msg) is None:
+                        print("      ✨ SUCCESS! The job row disappeared.")
+                        return "WON"
+
+                    time.sleep(1)
+
+                print("      ❌ The job row never disappeared.")
+                return "LOST"
+
+            except Exception:
+                print("      ⚠️ Modal blocked (Job likely 'Under Review'). Retrying loop...")
+                time.sleep(1)
+                continue
+
+        print("      ❌ Max attempts reached. The job is gone or locked.")
+        return "LOST"
+
+    except Exception as fatal_error:
+        print(f"      🔴 FATAL COMBAT CRASH: {fatal_error}")
+        return f"CRASH: {fatal_error}"
+
+
+def do_login(page):
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+    try:
+        page.wait_for_selector("#userId", timeout=15000)
+    except Exception:
+        pass  # form may live inside a frame; handled below
+
+    try:
+        page.locator("#userId").fill(SF_USERNAME, timeout=3000)
+        page.locator("#userPin").fill(SF_PASSWORD, timeout=3000)
+        page.locator("#userPin").press("Enter")
+        return True
+    except Exception:
+        for frame in page.frames:
+            try:
+                frame.locator("#userId").fill(SF_USERNAME, timeout=2000)
+                frame.locator("#userPin").fill(SF_PASSWORD, timeout=2000)
+                frame.locator("#userPin").press("Enter")
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def wait_for_jobs_page(page, timeout=25):
+    """Returns 'empty', 'rows', or 'unknown' once the jobs page has rendered."""
+    for _ in range(timeout):
+        try:
+            text = page.locator("body").inner_text().lower()
+            if "there are no jobs available" in text:
+                return "empty"
+            if re.search(r"\d{2}/\d{2}/\d{4}", text):
+                return "rows"
+        except Exception:
+            pass
+        time.sleep(1)
+    return "unknown"
+
+
 # ==========================================
 # 🚀 MAIN LOOP
 # ==========================================
 def run_check(known_jobs):
-    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE
-    
-    # Fetch live settings from Redis right at the start of every cycle
-    enable_24h_setting, dynamic_blackout_dates = get_config()
-    
-    now_pst = datetime.utcnow() - timedelta(hours=8)
-    
-    if now_pst.hour == 6 and now_pst.minute < 5:
-        today_str = now_pst.strftime("%Y-%m-%d")
+    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS
+
+    # Fetch live settings at the start of every cycle
+    enforce_24h, notify_all, dynamic_blackouts = get_config()
+    now = now_pacific()
+
+    if now.hour == 6 and now.minute < 5:
+        today_str = now.strftime("%Y-%m-%d")
         if LAST_HEARTBEAT_DATE != today_str:
             send_push("🟢 Daily Heartbeat: Bot is active and scanning.", title="System Status")
             LAST_HEARTBEAT_DATE = today_str
 
-    print(f"[{now_pst.strftime('%I:%M %p')}] 🚀 Scanning SmartFind... (Combat Mode: {enable_24h_setting})")
-    
+    print(f"[{now.strftime('%I:%M %p')}] 🚀 Scanning SmartFind... (24h rule: {enforce_24h}, notify all: {notify_all})")
+    STATE["last_scan"] = now.strftime("%b %d, %I:%M %p")
+    STATE["last_result"] = "scan started"
+
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True, 
-            args=[
-                "--no-sandbox", 
-                "--disable-setuid-sandbox", 
-                "--disable-dev-shm-usage", 
-                "--disable-gpu", 
-                "--single-process", 
-                "--no-zygote",
-                "--disable-extensions"
-            ]
-        )
-        context = browser.new_context(viewport={'width': 1920, 'height': 1080})
-        page = context.new_page()
-        page.on("dialog", lambda dialog: dialog.accept())
-        
+        browser = None
         try:
-            page.goto("https://westcontracosta.eschoolsolutions.com/logOnInitAction.do", wait_until="networkidle")
-            
-            login_success = False
-            try:
-                page.locator("#userId").fill(SF_USERNAME, timeout=2000)
-                page.locator("#userPin").fill(SF_PASSWORD, timeout=2000)
-                page.locator("#userPin").press("Enter")
-                login_success = True
-            except:
-                for frame in page.frames:
-                    try:
-                        frame.locator("#userId").fill(SF_USERNAME, timeout=1000)
-                        frame.locator("#userPin").fill(SF_PASSWORD, timeout=1000)
-                        frame.locator("#userPin").press("Enter")
-                        login_success = True
-                        break
-                    except:
-                        continue
-            
-            if not login_success:
+            browser = p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                    "--disable-extensions",
+                ],
+            )
+            context = browser.new_context(viewport={"width": 1920, "height": 1080})
+            page = context.new_page()
+            page.on("dialog", lambda dialog: dialog.accept())
+
+            # ---- Login ----
+            if not do_login(page):
                 LOGIN_FAIL_COUNT += 1
+                STATE["last_result"] = "login failed"
+                print(f"   ❌ Login failed ({LOGIN_FAIL_COUNT}/5)")
                 if LOGIN_FAIL_COUNT >= 5:
                     send_push("🔴 CRITICAL: Bot cannot login (5 failures). Check password or site.", title="Login Error")
-                    LOGIN_FAIL_COUNT = 0 
-                return 
-
-            LOGIN_FAIL_COUNT = 0
-            page.wait_for_load_state("networkidle")
-            time.sleep(5) 
-
-            blocked_dates = get_active_dates(page, dynamic_blackout_dates)
-
-            page.goto("https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jobs/available", wait_until="networkidle")
-            time.sleep(8)
-
-            if "there are no jobs available" in page.locator("body").inner_text().lower():
-                known_jobs.clear()
+                    LOGIN_FAIL_COUNT = 0
                 return
 
-            new_jobs_found = []
-            current_scan_signatures = set()
-            rows = page.locator("tr").all()
-            
-            for row in rows:
-                clean_msg, job_date_str, duration = parse_row_to_clean_string(row)
-                if clean_msg:
-                    fingerprint = clean_msg
-                    
-                    if job_date_str in blocked_dates:
-                        continue
-                        
-                    try:
-                        job_dt_check = datetime.strptime(job_date_str, "%m/%d/%Y")
-                        
-                        # 🚫 TUESDAY BLACKOUT
-                        if job_dt_check.weekday() == 1:
-                            continue
-                            
-                    except:
-                        pass
-                    
-                    if fingerprint in known_jobs:
-                        current_scan_signatures.add(fingerprint)
+            LOGIN_FAIL_COUNT = 0
+            try:
+                page.wait_for_load_state("networkidle", timeout=20000)
+            except Exception:
+                pass
+            time.sleep(5)
+            print(f"   🔐 After login: {page.url}")
+
+            # ---- Dates you can't take ----
+            blocked_dates, from_page = get_active_dates(page, dynamic_blackouts)
+            print(f"   🚫 {len(blocked_dates)} blocked dates "
+                  f"({len(dynamic_blackouts)} dashboard, {from_page} found on Active Jobs page)")
+
+            # ---- Available jobs ----
+            page.goto(AVAILABLE_URL, wait_until="domcontentloaded", timeout=60000)
+            state = wait_for_jobs_page(page)
+            time.sleep(3)
+
+            if state == "empty":
+                known_jobs.clear()
+                STATE["last_result"] = "no jobs available"
+                CONSECUTIVE_ERRORS = 0
+                print("   📭 No jobs available.")
+                return
+
+            jobs = []
+            for row in page.locator("tr").all():
+                try:
+                    msg, date_str, duration = parse_row_to_clean_string(row)
+                except Exception:
+                    continue
+                if msg:
+                    jobs.append({"msg": msg, "date": date_str, "duration": duration})
+
+            if not jobs:
+                body = page.locator("body").inner_text()[:300].replace("\n", " ")
+                print(f"   📄 No job rows found (page state: {state}). Page text: {body}")
+
+            new_jobs = [j for j in jobs if j["msg"] not in known_jobs]
+            print(f"   📋 {len(jobs)} jobs on page, {len(new_jobs)} new")
+
+            # 1) Notify about EVERY new job, any school (toggle on dashboard)
+            if notify_all and new_jobs:
+                lines = []
+                for j in new_jobs:
+                    reason = combat_skip_reason(j, blocked_dates, enforce_24h)
+                    lines.append(j["msg"] + (" ✅ eligible" if reason is None else f" (skip: {reason})"))
+                send_push_chunked(f"🆕 {len(new_jobs)} NEW JOB(S):", lines)
+
+            # Remember what's on the page now (jobs that leave the page are forgotten,
+            # so a job that is released and re-posted counts as new again)
+            current = {j["msg"] for j in jobs}
+            known_jobs.intersection_update(current)
+            known_jobs.update(current)
+
+            # 2) Fight only for jobs that meet your parameters
+            retry = set()
+            if AUTO_ACCEPT_ENABLED:
+                for j in new_jobs:
+                    reason = combat_skip_reason(j, blocked_dates, enforce_24h)
+                    if reason:
+                        print(f"   ⏭️ not fighting ({reason}): {j['msg']}")
                         continue
 
-                    if not is_target_school(clean_msg):
-                        current_scan_signatures.add(fingerprint)
-                        continue
-                        
-                    if duration > AUTO_ACCEPT_MAX_HOURS:
-                        current_scan_signatures.add(fingerprint)
-                        continue
+                    send_push(f"⚡ COMBAT MODE INITIATED:\n{j['msg']}")
+                    result = attempt_auto_accept(page, j["msg"])
 
-                    accepted = False
-                    fought_and_lost = False 
-                    
-                    if AUTO_ACCEPT_ENABLED:
-                        is_notify_only = job_date_str in NOTIFY_ONLY_DATES
-                        if not is_notify_only:
-                            is_safe_time = check_24h_rule(job_date_str, enable_24h_setting)
-                            is_long_enough = duration >= AUTO_ACCEPT_MIN_HOURS
-                            
-                            if is_long_enough and is_safe_time:
-                                send_push(f"⚡ COMBAT MODE INITIATED:\n{clean_msg}")
-                                
-                                result = attempt_auto_accept(page, row, clean_msg)
-                                
-                                if result == "WON":
-                                    send_push(f"🎉 SECURED JOB ({duration}h):\n{clean_msg}")
-                                    accepted = True
-                                    blocked_dates.add(job_date_str)
-                                elif result == "LOST":
-                                    send_push(f"⚠️ LOST FIGHT FOR:\n{clean_msg}")
-                                    fought_and_lost = True 
-                                else:
-                                    send_push(f"🔴 COMBAT CRASHED:\n{clean_msg}\n{result}")
-                                    fought_and_lost = True
+                    if result == "WON":
+                        send_push(f"🎉 SECURED JOB ({j['duration']}h):\n{j['msg']}")
+                        blocked_dates.add(j["date"])
+                    elif result == "LOST":
+                        send_push(f"⚠️ LOST FIGHT FOR:\n{j['msg']}")
+                        if RETRY_LOST_FIGHTS:
+                            retry.add(j["msg"])
+                    else:
+                        send_push(f"🔴 COMBAT CRASHED:\n{j['msg']}\n{result}")
 
-                    if not accepted and not fought_and_lost:
-                        if duration >= NOTIFICATION_MIN_HOURS:
-                            new_jobs_found.append(clean_msg)
-                        current_scan_signatures.add(fingerprint)
+            known_jobs.difference_update(retry)
 
-            if new_jobs_found:
-                msg = f"🚨 {len(new_jobs_found)} NEW TARGET JOB(S):\n"
-                for job in new_jobs_found:
-                    msg += f"{job}\n"
-                send_push(msg)
-                known_jobs.update(current_scan_signatures)
+            STATE["last_result"] = f"{len(jobs)} jobs on page, {len(new_jobs)} new"
+            CONSECUTIVE_ERRORS = 0
 
         except Exception as global_error:
             print(f"❌ Global Error: {global_error}")
+            STATE["last_result"] = "error (see logs)"
+            CONSECUTIVE_ERRORS += 1
+            if CONSECUTIVE_ERRORS >= 5:
+                send_push(f"🔴 Bot has errored {CONSECUTIVE_ERRORS} scans in a row:\n{str(global_error)[:200]}",
+                          title="Bot Errors")
+                CONSECUTIVE_ERRORS = 0
         finally:
-            browser.close()
+            if browser:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+
 
 # ==========================================
 # 🧵 BACKGROUND BOT THREAD & SERVER START
 # ==========================================
 def run_bot_loop():
     known_jobs = set()
-    print("🤖 Bot Active. FEATURES: NOVEMBER-BLACKOUTS-FINAL + WEB DASHBOARD")
+    print("🤖 Bot Active. FEATURES: ALL-JOB ALERTS + COMBAT ALERTS + DASHBOARD TOGGLES")
+
+    missing = [name for name, value in [
+        ("SF_USERNAME", SF_USERNAME), ("SF_PASSWORD", SF_PASSWORD),
+        ("PUSHOVER_USER", PUSHOVER_USER), ("PUSHOVER_TOKEN", PUSHOVER_TOKEN),
+    ] if not value]
+    if missing:
+        print(f"⚠️ MISSING ENVIRONMENT VARIABLES: {', '.join(missing)}")
+    if not db:
+        print("⚠️ Upstash Redis not configured: dashboard changes will reset on restart.")
+    if not DASH_PASSWORD:
+        print("⚠️ DASH_PASSWORD not set: the dashboard is locked until you set it.")
+
+    send_push("🤖 Bot started")
+
     while True:
-        run_check(known_jobs)
-        time.sleep(60)
+        try:
+            run_check(known_jobs)
+        except Exception as e:
+            print(f"❌ run_check crashed: {e}")
+        time.sleep(CYCLE_SLEEP_SECONDS)
+
 
 if __name__ == "__main__":
-    # Start bot loop in background thread
     bot_thread = threading.Thread(target=run_bot_loop, daemon=True)
     bot_thread.start()
 
-    # Start FastAPI web dashboard on main thread
     port = int(os.getenv("PORT", 8080))
     uvicorn.run(app, host="0.0.0.0", port=port)
