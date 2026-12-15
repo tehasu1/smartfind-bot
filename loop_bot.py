@@ -512,26 +512,48 @@ def attempt_auto_accept(page, job_msg):
 
 
 def do_login(page):
-    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     try:
-        page.wait_for_selector("#userId", timeout=15000)
+        page.goto(LOGIN_URL, wait_until="networkidle", timeout=60000)
     except Exception:
-        pass  # form may live inside a frame; handled below
+        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+
+    time.sleep(2)
+
+    user_selectors = [
+        "#userId",
+        "input[name='userId']",
+        "input[id*='user' i]",
+        "input[placeholder*='Access' i]",
+        "input[type='text']",
+    ]
+    pin_selectors = [
+        "#userPin",
+        "input[name='userPin']",
+        "input[id*='pin' i]",
+        "input[type='password']",
+    ]
+
+    targets = [page] + list(page.frames)
+    for target in targets:
+        for u_sel in user_selectors:
+            for p_sel in pin_selectors:
+                try:
+                    u_box = target.locator(u_sel).first
+                    p_box = target.locator(p_sel).first
+                    if u_box.is_visible(timeout=1000) and p_box.is_visible(timeout=1000):
+                        u_box.fill(SF_USERNAME, timeout=3000)
+                        p_box.fill(SF_PASSWORD, timeout=3000)
+                        p_box.press("Enter")
+                        return True
+                except Exception:
+                    continue
 
     try:
-        page.locator("#userId").fill(SF_USERNAME, timeout=3000)
-        page.locator("#userPin").fill(SF_PASSWORD, timeout=3000)
-        page.locator("#userPin").press("Enter")
-        return True
-    except Exception:
-        for frame in page.frames:
-            try:
-                frame.locator("#userId").fill(SF_USERNAME, timeout=2000)
-                frame.locator("#userPin").fill(SF_PASSWORD, timeout=2000)
-                frame.locator("#userPin").press("Enter")
-                return True
-            except Exception:
-                continue
+        title = page.title()
+        body_snippet = page.locator("body").inner_text(timeout=3000)[:250].replace("\n", " ")
+        print(f"   🔍 Login debug | URL: {page.url} | Title: {title} | Text: {body_snippet}")
+    except Exception as e:
+        print(f"   🔍 Login debug failed ({page.url}): {e}")
     return False
 
 
@@ -592,6 +614,7 @@ def run_check(known_jobs):
         try:
             browser = p.chromium.launch(
                 headless=True,
+                channel="chromium",
                 args=[
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
@@ -600,7 +623,14 @@ def run_check(known_jobs):
                     "--disable-extensions",
                 ],
             )
-            context = browser.new_context(viewport={"width": 1920, "height": 1080})
+            context = browser.new_context(
+                viewport={"width": 1920, "height": 1080},
+                user_agent=(
+                    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                ),
+            )
             page = context.new_page()
             page.on("dialog", lambda dialog: dialog.accept())
 
