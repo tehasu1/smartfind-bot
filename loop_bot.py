@@ -3,6 +3,7 @@ SmartFind Bot (loop_bot.py)
 
 - Scans SmartFind every ~minute and sends a push for every NEW job (toggle on dashboard)
 - Fights (auto-accepts) only jobs that meet your parameters, with a separate push
+- Combat mode keeps retrying through "someone is being called" locks until the job is won or gone
 - Web dashboard (password protected) to change settings live, stored in Upstash Redis
 - /status page shows when the last scan ran
 """
@@ -60,8 +61,19 @@ AVAILABLE_URL = "https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jo
 AUTO_ACCEPT_ENABLED = True
 RETRY_LOST_FIGHTS = False      # True = try again on later scans if a fight is lost but the job is still listed
 CYCLE_SLEEP_SECONDS = 60
-COMBAT_MAX_ATTEMPTS = 60       # Keeps fighting while the job remains visible on the page
 KNOWN_JOBS_REDIS_KEY = "known_jobs_v1"
+
+# --- ⚔️ Combat loop settings ---
+COMBAT_MAX_SECONDS = 300       # keep fighting one job for up to 5 minutes
+COMBAT_RETRY_DELAY = 0.4       # seconds between clicks (about 2-3 per second, like mashing by hand)
+COMBAT_REFRESH_SECONDS = 45    # reload the list now and then in case it's stale (0 = never)
+
+CONFIRM_SELECTOR = "button:has-text('Confirm')"
+MODAL_SELECTOR = "[role='dialog'], mat-dialog-container, .modal.show, .modal-dialog, .cdk-overlay-pane"
+# Words that mean "job is locked right now" if SmartFind uses a native browser alert.
+BLOCKED_HINTS = ("being called", "currently", "unavailable", "not available",
+                 "under review", "in the process", "another")
+LAST_DIALOG = {"time": 0.0, "text": ""}
 
 # Permanent blackout dates (MM/DD/YYYY). Day-to-day dates are set on the dashboard instead.
 MANUAL_BLACKOUT_DATES = []
@@ -88,7 +100,6 @@ LOGIN_FAIL_COUNT = 0
 CONSECUTIVE_ERRORS = 0
 LAST_HEARTBEAT_DATE = None
 STATE = {"last_scan": "never", "last_result": "not run yet"}
-SCAN_LOCK = threading.Lock()
 
 # ==========================================
 # 🗄️ LIVE SETTINGS (Upstash Redis, or memory if not configured)
@@ -471,75 +482,209 @@ def find_row(page, msg):
     return None
 
 
-def attempt_auto_accept(page, job_msg):
-    print("   ⚔️ ENGAGING COMBAT MODE (persistent until won or job disappears)...")
+# ---------------- Combat helpers ----------------
+def handle_dialog(dialog):
+    """Remembers native browser alerts (and accepts them) so combat can read them."""
+    LAST_DIALOG["time"] = time.time()
+    LAST_DIALOG["text"] = dialog.message or ""
     try:
-        attempt = 0
-        while attempt < COMBAT_MAX_ATTEMPTS:
+        dialog.accept()
+    except Exception:
+        pass
+
+
+def visible_modal_text(page):
+    """Text of the first visible popup, or '' if there isn't one."""
+    try:
+        modal = page.locator(MODAL_SELECTOR).first
+        if modal.is_visible():
+            return modal.inner_text(timeout=1000).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def dismiss_popup(page):
+    """Closes a 'someone is being called' style popup so the next click lands on the page."""
+    try:
+        btn = page.locator(
+            "[role='dialog'] button:has-text('OK'), [role='dialog'] button:has-text('Close'), "
+            "[role='dialog'] button:has-text('Cancel'), [role='dialog'] button:has-text('Dismiss'), "
+            ".modal button:has-text('OK'), .modal button:has-text('Close'), "
+            "mat-dialog-container button:has-text('OK'), mat-dialog-container button:has-text('Close')"
+        ).first
+        if btn.is_visible():
+            btn.click(force=True, timeout=1500)
+            return
+    except Exception:
+        pass
+    try:
+        page.keyboard.press("Escape")
+    except Exception:
+        pass
+
+
+def looks_successful(page):
+    try:
+        return "success" in page.locator("body").inner_text().lower()
+    except Exception:
+        return False
+
+
+def locate_job(page, row, msg):
+    """Cheap check first (parses ONE row); scans the whole table only if the row moved."""
+    if row is not None:
+        try:
+            current, _, _ = parse_row_to_clean_string(row)
+            if current == msg:
+                return row
+        except Exception:
+            pass
+    return find_row(page, msg)
+
+
+def click_accept(row):
+    accept_btn = row.locator("button:has-text('Accept'), a:has-text('Accept'), [aria-label*='Accept' i]").first
+    if accept_btn.is_visible():
+        accept_btn.click(force=True, timeout=2500)
+        return
+    cell = row.locator("td, [role='cell'], mat-cell").last
+    icon = cell.locator("svg, i, span, img, a, button").first
+    if icon.is_visible():
+        icon.click(force=True, timeout=2500)
+    else:
+        cell.click(force=True, timeout=2500)
+
+
+def wait_for_outcome(page, since, timeout=2.5):
+    """
+    After clicking Accept, report what the page did, polling every 0.1s:
+      'confirm'  -> the Confirm window opened
+      'blocked'  -> a popup (e.g. 'someone is being called') appeared instead
+      'won'      -> a success message appeared
+      'nothing'  -> no visible reaction
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        if LAST_DIALOG["time"] >= since:
+            text = LAST_DIALOG["text"]
+            if "success" in text.lower():
+                return "won", text
+            if any(h in text.lower() for h in BLOCKED_HINTS):
+                return "blocked", text
+        try:
+            if page.locator(CONFIRM_SELECTOR).first.is_visible():
+                return "confirm", ""
+        except Exception:
+            pass
+        text = visible_modal_text(page)
+        if text:
+            if "success" in text.lower():
+                return "won", text
+            return "blocked", text
+        time.sleep(0.1)
+    return "nothing", ""
+
+
+def wait_after_confirm(page, row, job_msg, timeout=15):
+    """After clicking Confirm: 'won', 'blocked' (locked popup appeared), or 'unknown'."""
+    clicked_at = time.time()
+    end = clicked_at + timeout
+    while time.time() < end:
+        if looks_successful(page):
+            return "won", ""
+        if LAST_DIALOG["time"] >= clicked_at and any(h in LAST_DIALOG["text"].lower() for h in BLOCKED_HINTS):
+            return "blocked", LAST_DIALOG["text"]
+        try:
+            confirm_open = page.locator(CONFIRM_SELECTOR).first.is_visible()
+        except Exception:
+            confirm_open = False
+        if not confirm_open:
+            text = visible_modal_text(page)
+            if text:
+                return "blocked", text
+            if locate_job(page, row, job_msg) is None:
+                return "won", ""
+        time.sleep(0.4)
+    return "unknown", ""
+
+
+# ---------------- The combat loop ----------------
+def attempt_auto_accept(page, job_msg):
+    print("   ⚔️ ENGAGING COMBAT MODE (retrying through 'being called' locks)...")
+    start = time.time()
+    last_refresh = start
+    attempt = 0
+    popups_logged = 0
+    row = find_row(page, job_msg)
+
+    try:
+        while time.time() - start < COMBAT_MAX_SECONDS:
             attempt += 1
-            row = find_row(page, job_msg)
+
+            # Occasionally reload the list in case the page is showing stale data
+            if COMBAT_REFRESH_SECONDS and time.time() - last_refresh > COMBAT_REFRESH_SECONDS:
+                last_refresh = time.time()
+                try:
+                    page.reload(wait_until="domcontentloaded")
+                    wait_for_jobs_page(page)
+                    time.sleep(2)
+                except Exception:
+                    pass
+                row = None
+
+            # Still listed? (cheap check; full scan only if the row moved)
+            row = locate_job(page, row, job_msg)
             if row is None:
-                print("      ❌ Job is no longer on the page.")
+                if looks_successful(page):
+                    return "WON"
+                print("      ❌ Job is no longer listed (taken or filled).")
                 return "LOST"
 
+            clicked_at = time.time()
             try:
-                print(f"      👉 [Attempt {attempt}/{COMBAT_MAX_ATTEMPTS}] Clicking Accept control...")
-                accept_btn = row.locator("button:has-text('Accept'), a:has-text('Accept'), [aria-label*='Accept' i]").first
-                if accept_btn.is_visible(timeout=500):
-                    accept_btn.click(force=True, timeout=2500)
-                else:
-                    accept_cell = row.locator("td, [role='cell'], mat-cell").last
-                    icon = accept_cell.locator("svg, i, span, img, a, button").first
-                    if icon.is_visible(timeout=500):
-                        icon.click(force=True, timeout=2500)
-                    else:
-                        accept_cell.click(force=True, timeout=2500)
+                click_accept(row)
             except Exception:
-                print("      ⚠️ Failed to click Accept control. Retrying while row is still present...")
-                time.sleep(0.75)
+                row = None
+                time.sleep(COMBAT_RETRY_DELAY)
                 continue
 
-            try:
-                confirm_btn = page.locator(
-                    "button:has-text('Confirm'), button:has-text('Yes'), button:has-text('Accept Job')"
-                ).first
-                confirm_btn.wait_for(state="visible", timeout=5000)
+            outcome, text = wait_for_outcome(page, clicked_at)
 
-                print("      👉 Confirm modal appeared! Clicking Confirm...")
-                confirm_btn.click(force=True)
+            if outcome == "won":
+                print("      ✨ SUCCESS! Confirmation message seen.")
+                return "WON"
 
-                print("      🧘 Waiting for confirmation or row removal (up to 20s)...")
-                for _ in range(20):
-                    try:
-                        page_text = page.locator("body").inner_text().lower()
-                        if "success" in page_text or "successfully accepted" in page_text or "job number" in page_text:
-                            print("      ✨ SUCCESS! Found confirmation message on page.")
-                            return "WON"
-                    except Exception:
-                        pass
-
-                    if find_row(page, job_msg) is None:
-                        print("      ✨ SUCCESS! The job row disappeared.")
-                        return "WON"
-
-                    time.sleep(1)
-
-                print("      🔁 Row still present after confirm check; continuing combat loop...")
+            if outcome == "blocked":
+                if popups_logged < 5:
+                    print(f"      🔒 Locked (attempt {attempt}): {text[:150]!r}")
+                    popups_logged += 1
+                dismiss_popup(page)
+                time.sleep(COMBAT_RETRY_DELAY)
                 continue
 
-            except Exception:
-                # If the row vanished while waiting for the modal, the job was taken or closed
-                if find_row(page, job_msg) is None:
-                    print("      ❌ Job row disappeared while waiting for modal.")
-                    return "LOST"
-                print("      ⚠️ Confirm modal not open yet; continuing combat loop while job is listed...")
-                time.sleep(0.75)
+            if outcome == "confirm":
+                print(f"      👉 Confirm window open (attempt {attempt}). Clicking Confirm...")
+                try:
+                    page.locator(CONFIRM_SELECTOR).first.click(force=True, timeout=2000)
+                except Exception:
+                    continue
+                result, text = wait_after_confirm(page, row, job_msg)
+                if result == "won":
+                    print("      ✨ SUCCESS! Job accepted.")
+                    return "WON"
+                if result == "blocked":
+                    if popups_logged < 5:
+                        print(f"      🔒 Locked after Confirm (attempt {attempt}): {text[:150]!r}")
+                        popups_logged += 1
+                    dismiss_popup(page)
+                time.sleep(COMBAT_RETRY_DELAY)
                 continue
 
-        if find_row(page, job_msg) is None:
-            print("      ❌ Job disappeared after extended combat attempts.")
-        else:
-            print(f"      ❌ Reached {COMBAT_MAX_ATTEMPTS} attempts while job remained listed.")
+            # outcome == "nothing": the click opened nothing, so try again
+            time.sleep(COMBAT_RETRY_DELAY)
+
+        print(f"      ❌ Gave up after {COMBAT_MAX_SECONDS}s ({attempt} attempts).")
         return "LOST"
 
     except Exception as fatal_error:
@@ -547,13 +692,15 @@ def attempt_auto_accept(page, job_msg):
         return f"CRASH: {fatal_error}"
 
 
+# ---------------- Login & page loading ----------------
 def do_login(page):
+    page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
     try:
-        page.goto(LOGIN_URL, wait_until="networkidle", timeout=60000)
+        page.wait_for_selector("#userId", timeout=15000)
     except Exception:
-        page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=60000)
+        pass  # form may live inside a frame; handled below
 
-    time.sleep(2)
+    time.sleep(1)
 
     user_selectors = [
         "#userId",
@@ -576,7 +723,7 @@ def do_login(page):
                 try:
                     u_box = target.locator(u_sel).first
                     p_box = target.locator(p_sel).first
-                    if u_box.is_visible(timeout=1000) and p_box.is_visible(timeout=1000):
+                    if u_box.is_visible() and p_box.is_visible():
                         u_box.fill(SF_USERNAME, timeout=3000)
                         p_box.fill(SF_PASSWORD, timeout=3000)
                         p_box.press("Enter")
@@ -599,7 +746,7 @@ def ensure_available_jobs_page(page):
         avail_tab = page.locator(
             "a[href*='/jobs/available'], button:has-text('Available Jobs'), a:has-text('Available Jobs')"
         ).first
-        if avail_tab.is_visible(timeout=2000):
+        if avail_tab.is_visible():
             avail_tab.click(timeout=5000)
             time.sleep(2)
     except Exception:
@@ -623,7 +770,7 @@ def wait_for_jobs_page(page, timeout=25):
             if "there are no jobs available" in text or "no jobs found" in text:
                 return "empty"
             # Strip the top profile expiration banner and current timestamp before checking rows
-            body_clean = re.sub(r"you have the following dates on your profile:.*?expires\.", "", text)
+            body_clean = re.sub(r"you have the following dates on your profile:.*?expires\.", "", text, flags=re.S)
             body_clean = re.sub(r"job search\s+[a-z]+\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}\s+[ap]m", "", body_clean)
             if re.search(r"\d{2}/\d{2}/\d{4}", body_clean) and re.search(r"\d{1,2}:\d{2}\s?[ap]m", body_clean):
                 return "rows"
@@ -638,10 +785,6 @@ def wait_for_jobs_page(page, timeout=25):
 # ==========================================
 def run_check(known_jobs):
     global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS
-
-    if not SCAN_LOCK.acquire(blocking=False):
-        print("   ⏳ Previous scan still running; skipping overlapping start.")
-        return
 
     enforce_24h, notify_all, dynamic_blackouts = get_config()
     now = now_pacific()
@@ -670,7 +813,6 @@ def run_check(known_jobs):
                     "--disable-gpu",
                     "--disable-extensions",
                     "--no-zygote",
-                    "--js-flags=--max-old-space-size=256",
                 ],
             )
             context = browser.new_context(
@@ -683,7 +825,7 @@ def run_check(known_jobs):
             )
             page = context.new_page()
             page.set_default_timeout(20000)
-            page.on("dialog", lambda dialog: dialog.accept())
+            page.on("dialog", handle_dialog)
 
             # ---- Login ----
             if not do_login(page):
@@ -710,13 +852,13 @@ def run_check(known_jobs):
 
             # ---- Available jobs ----
             on_avail = ensure_available_jobs_page(page)
-            state = wait_for_jobs_page(page)
-            time.sleep(2)
-
             if not on_avail:
                 print(f"   ⚠️ Expected /jobs/available but ended up on {page.url}; skipping scan to avoid reading active jobs.")
                 STATE["last_result"] = "skipped (not on available jobs)"
                 return
+
+            state = wait_for_jobs_page(page)
+            time.sleep(2)
 
             if state == "empty":
                 known_jobs.clear()
@@ -735,8 +877,8 @@ def run_check(known_jobs):
                     continue
                 if msg and msg not in seen_in_scan:
                     seen_in_scan.add(msg)
-                    # Ignore jobs you are already booked/working on active jobs
-                    if msg in active_job_msgs or date_str in blocked_dates:
+                    # Jobs already on your Active list are yours; don't alert or fight for them
+                    if msg in active_job_msgs:
                         continue
                     jobs.append({"msg": msg, "date": date_str, "duration": duration})
 
@@ -755,12 +897,12 @@ def run_check(known_jobs):
                     lines.append(j["msg"] + (" ✅ eligible" if reason is None else f" (skip: {reason})"))
                 send_push_chunked(f"🆕 {len(new_jobs)} NEW JOB(S):", lines)
 
-            # Only prune known_jobs when we got a confirmed scan result (never on unknown/timeout)
+            # Remember what we've seen. Only forget jobs that left the page after a confirmed read.
+            current = {j["msg"] for j in jobs}
             if state == "rows" and jobs:
-                current = {j["msg"] for j in jobs}
                 known_jobs.intersection_update(current)
-                known_jobs.update(current)
-                save_known_jobs(known_jobs)
+            known_jobs.update(current)
+            save_known_jobs(known_jobs)
 
             # 2) Fight only for jobs that meet your parameters
             retry = set()
@@ -810,7 +952,6 @@ def run_check(known_jobs):
                     browser.close()
                 except Exception:
                     pass
-            SCAN_LOCK.release()
 
 
 # ==========================================
@@ -818,7 +959,7 @@ def run_check(known_jobs):
 # ==========================================
 def run_bot_loop():
     known_jobs = load_known_jobs()
-    print("🤖 Bot Active. FEATURES: ALL-JOB ALERTS + COMBAT ALERTS + DASHBOARD TOGGLES")
+    print("🤖 Bot Active. FEATURES: ALL-JOB ALERTS + PERSISTENT COMBAT + DASHBOARD TOGGLES")
 
     missing = [name for name, value in [
         ("SF_USERNAME", SF_USERNAME), ("SF_PASSWORD", SF_PASSWORD),
