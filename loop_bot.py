@@ -60,6 +60,7 @@ AVAILABLE_URL = "https://westcontracosta.eschoolsolutions.com/ui/#/substitute/jo
 AUTO_ACCEPT_ENABLED = True
 RETRY_LOST_FIGHTS = False      # True = try again on later scans if a fight is lost but the job is still listed
 CYCLE_SLEEP_SECONDS = 60
+COMBAT_MAX_ATTEMPTS = 60       # Keeps fighting while the job remains visible on the page
 KNOWN_JOBS_REDIS_KEY = "known_jobs_v1"
 
 # Permanent blackout dates (MM/DD/YYYY). Day-to-day dates are set on the dashboard instead.
@@ -471,36 +472,43 @@ def find_row(page, msg):
 
 
 def attempt_auto_accept(page, job_msg):
-    print("   ⚔️ ENGAGING COMBAT MODE...")
+    print("   ⚔️ ENGAGING COMBAT MODE (persistent until won or job disappears)...")
     try:
-        for attempt in range(1, 16):
+        attempt = 0
+        while attempt < COMBAT_MAX_ATTEMPTS:
+            attempt += 1
             row = find_row(page, job_msg)
             if row is None:
                 print("      ❌ Job is no longer on the page.")
                 return "LOST"
 
             try:
-                print(f"      👉 [Attempt {attempt}] Clicking Accept icon...")
-                accept_cell = row.locator("td, [role='cell'], mat-cell").last
-                icon = accept_cell.locator("svg, i, span, img, a, button").first
-                if icon.is_visible():
-                    icon.click(force=True, timeout=2000)
+                print(f"      👉 [Attempt {attempt}/{COMBAT_MAX_ATTEMPTS}] Clicking Accept control...")
+                accept_btn = row.locator("button:has-text('Accept'), a:has-text('Accept'), [aria-label*='Accept' i]").first
+                if accept_btn.is_visible(timeout=500):
+                    accept_btn.click(force=True, timeout=2500)
                 else:
-                    accept_cell.click(force=True, timeout=2000)
+                    accept_cell = row.locator("td, [role='cell'], mat-cell").last
+                    icon = accept_cell.locator("svg, i, span, img, a, button").first
+                    if icon.is_visible(timeout=500):
+                        icon.click(force=True, timeout=2500)
+                    else:
+                        accept_cell.click(force=True, timeout=2500)
             except Exception:
-                print("      ⚠️ Failed to click the Accept column. Retrying...")
-                time.sleep(1)
+                print("      ⚠️ Failed to click Accept control. Retrying while row is still present...")
+                time.sleep(0.75)
                 continue
 
             try:
-                print("      ⏳ Checking for Confirm Modal...")
-                confirm_btn = page.locator("button:has-text('Confirm')").first
-                confirm_btn.wait_for(state="visible", timeout=3000)
+                confirm_btn = page.locator(
+                    "button:has-text('Confirm'), button:has-text('Yes'), button:has-text('Accept Job')"
+                ).first
+                confirm_btn.wait_for(state="visible", timeout=5000)
 
-                print("      👉 Modal found! Clicking Confirm...")
+                print("      👉 Confirm modal appeared! Clicking Confirm...")
                 confirm_btn.click(force=True)
 
-                print("      🧘 Waiting for server success banner (up to 20s)...")
+                print("      🧘 Waiting for confirmation or row removal (up to 20s)...")
                 for _ in range(20):
                     try:
                         page_text = page.locator("body").inner_text().lower()
@@ -516,15 +524,22 @@ def attempt_auto_accept(page, job_msg):
 
                     time.sleep(1)
 
-                print("      ❌ The job row never disappeared.")
-                return "LOST"
-
-            except Exception:
-                print("      ⚠️ Modal blocked (Job likely 'Under Review'). Retrying loop...")
-                time.sleep(1)
+                print("      🔁 Row still present after confirm check; continuing combat loop...")
                 continue
 
-        print("      ❌ Max attempts reached. The job is gone or locked.")
+            except Exception:
+                # If the row vanished while waiting for the modal, the job was taken or closed
+                if find_row(page, job_msg) is None:
+                    print("      ❌ Job row disappeared while waiting for modal.")
+                    return "LOST"
+                print("      ⚠️ Confirm modal not open yet; continuing combat loop while job is listed...")
+                time.sleep(0.75)
+                continue
+
+        if find_row(page, job_msg) is None:
+            print("      ❌ Job disappeared after extended combat attempts.")
+        else:
+            print(f"      ❌ Reached {COMBAT_MAX_ATTEMPTS} attempts while job remained listed.")
         return "LOST"
 
     except Exception as fatal_error:
