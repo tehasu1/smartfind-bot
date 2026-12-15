@@ -368,9 +368,10 @@ def get_row_locators(page):
     return rows
 
 
-def get_active_dates(page, dynamic_blackouts):
-    """Dates you can't take: manual + dashboard blackouts + dates of jobs you already hold."""
+def get_active_jobs_and_dates(page, dynamic_blackouts):
+    """Returns (blocked_dates, active_job_msgs, from_page_count)."""
     blocked = set(dynamic_blackouts) | set(MANUAL_BLACKOUT_DATES)
+    active_msgs = set()
     from_page = 0
     try:
         try:
@@ -381,15 +382,19 @@ def get_active_dates(page, dynamic_blackouts):
         found = set()
         for row in get_row_locators(page):
             try:
-                if row.is_visible():
-                    found.update(re.findall(r"\d{2}/\d{2}/\d{4}", row.inner_text()))
+                if not row.is_visible():
+                    continue
+                found.update(re.findall(r"\d{2}/\d{2}/\d{4}", row.inner_text()))
+                msg, _, _ = parse_row_to_clean_string(row)
+                if msg:
+                    active_msgs.add(msg)
             except Exception:
                 continue
         from_page = len(found)
         blocked |= found
     except Exception as e:
         print(f"   ⚠️ Could not read active jobs page: {e}")
-    return blocked, from_page
+    return blocked, active_msgs, from_page
 
 
 # ==========================================
@@ -573,20 +578,24 @@ def do_login(page):
 
 
 def ensure_available_jobs_page(page):
-    """Navigates to Available Jobs and confirms URL/view is not stuck on Active Jobs."""
-    page.goto(AVAILABLE_URL, wait_until="domcontentloaded", timeout=60000)
-    for _ in range(15):
-        if "/jobs/available" in page.url.lower():
-            break
-        time.sleep(1)
-    if "/jobs/active" in page.url.lower():
-        try:
-            avail_link = page.locator("a[href*='/jobs/available'], button:has-text('Available Jobs')").first
-            if avail_link.is_visible():
-                avail_link.click(timeout=3000)
-                time.sleep(2)
-        except Exception:
-            pass
+    """Clicks the Available Jobs tab in Angular so SmartFind actually switches views."""
+    try:
+        avail_tab = page.locator(
+            "a[href*='/jobs/available'], button:has-text('Available Jobs'), a:has-text('Available Jobs')"
+        ).first
+        if avail_tab.is_visible(timeout=2000):
+            avail_tab.click(timeout=5000)
+            time.sleep(2)
+    except Exception:
+        pass
+
+    if "/jobs/available" not in page.url.lower():
+        page.goto(AVAILABLE_URL, wait_until="domcontentloaded", timeout=60000)
+        for _ in range(15):
+            if "/jobs/available" in page.url.lower():
+                break
+            time.sleep(1)
+
     return "/jobs/available" in page.url.lower()
 
 
@@ -597,9 +606,10 @@ def wait_for_jobs_page(page, timeout=25):
             text = page.locator("body").inner_text().lower()
             if "there are no jobs available" in text or "no jobs found" in text:
                 return "empty"
-            # Strip the top profile expiration banner before checking for real job dates/times
-            body_without_header = re.sub(r"you have the following dates on your profile:.*?expires\.", "", text)
-            if re.search(r"\d{2}/\d{2}/\d{4}", body_without_header) and re.search(r"\d{1,2}:\d{2}\s?[ap]m", body_without_header):
+            # Strip the top profile expiration banner and current timestamp before checking rows
+            body_clean = re.sub(r"you have the following dates on your profile:.*?expires\.", "", text)
+            body_clean = re.sub(r"job search\s+[a-z]+\s+\d{1,2},\s+\d{4}\s+\d{1,2}:\d{2}\s+[ap]m", "", body_clean)
+            if re.search(r"\d{2}/\d{2}/\d{4}", body_clean) and re.search(r"\d{1,2}:\d{2}\s?[ap]m", body_clean):
                 return "rows"
         except Exception:
             pass
@@ -670,7 +680,7 @@ def run_check(known_jobs):
             print(f"   🔐 After login: {page.url}")
 
             # ---- Dates you can't take ----
-            blocked_dates, from_page = get_active_dates(page, dynamic_blackouts)
+            blocked_dates, active_job_msgs, from_page = get_active_jobs_and_dates(page, dynamic_blackouts)
             print(f"   🚫 {len(blocked_dates)} blocked dates "
                   f"({len(dynamic_blackouts)} dashboard, {from_page} found on Active Jobs page)")
 
@@ -701,11 +711,14 @@ def run_check(known_jobs):
                     continue
                 if msg and msg not in seen_in_scan:
                     seen_in_scan.add(msg)
+                    # Ignore jobs you are already booked/working on active jobs
+                    if msg in active_job_msgs or date_str in blocked_dates:
+                        continue
                     jobs.append({"msg": msg, "date": date_str, "duration": duration})
 
             if not jobs:
                 body = page.locator("body").inner_text()[:350].replace("\n", " ")
-                print(f"   📄 No job rows found (page state: {state}). Page text: {body}")
+                print(f"   📄 No available job rows found (page state: {state}). Page text: {body}")
 
             new_jobs = [j for j in jobs if j["msg"] not in known_jobs]
             print(f"   📋 {len(jobs)} jobs on page, {len(new_jobs)} new")
@@ -718,12 +731,12 @@ def run_check(known_jobs):
                     lines.append(j["msg"] + (" ✅ eligible" if reason is None else f" (skip: {reason})"))
                 send_push_chunked(f"🆕 {len(new_jobs)} NEW JOB(S):", lines)
 
-            # Remember what's on the page now (jobs that leave the page are forgotten,
-            # so a job that is released and re-posted counts as new again)
-            current = {j["msg"] for j in jobs}
-            known_jobs.intersection_update(current)
-            known_jobs.update(current)
-            save_known_jobs(known_jobs)
+            # Only prune known_jobs when we got a confirmed scan result (never on unknown/timeout)
+            if state == "rows" and jobs:
+                current = {j["msg"] for j in jobs}
+                known_jobs.intersection_update(current)
+                known_jobs.update(current)
+                save_known_jobs(known_jobs)
 
             # 2) Fight only for jobs that meet your parameters
             retry = set()
