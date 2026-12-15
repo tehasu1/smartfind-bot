@@ -782,6 +782,52 @@ def ensure_available_jobs_page(page):
     return "/jobs/available" in page.url.lower()
 
 
+def parse_job_rows(page):
+    """Every readable job row currently on the page."""
+    out, seen = [], set()
+    for row in get_row_locators(page):
+        try:
+            msg, date_str, duration = parse_row_to_clean_string(row)
+        except Exception:
+            continue
+        if msg and msg not in seen:
+            seen.add(msg)
+            out.append({"msg": msg, "date": date_str, "duration": duration})
+    return out
+
+
+def load_available_jobs(page, active_job_msgs):
+    """
+    Waits for the real Available Jobs list. SmartFind can keep showing the old
+    'My current / active jobs' table for a while after the tab switches, so rows that
+    match your active jobs don't count as loaded.
+    Returns (state, jobs): state is 'empty', 'rows', or 'stale'.
+    """
+    for attempt in (1, 2):
+        try:
+            page.wait_for_load_state("networkidle", timeout=15000)
+        except Exception:
+            pass
+        for _ in range(12):
+            try:
+                text = page.locator("body").inner_text().lower()
+            except Exception:
+                text = ""
+            if "there are no jobs available" in text or "no jobs found" in text:
+                return "empty", []
+            fresh = [j for j in parse_job_rows(page) if j["msg"] not in active_job_msgs]
+            if fresh:
+                return "rows", fresh
+            time.sleep(1.5)
+        print(f"   ⚠️ Page still shows only your active jobs (try {attempt}); reloading...")
+        try:
+            page.reload(wait_until="domcontentloaded")
+        except Exception:
+            pass
+        time.sleep(3)
+    return "stale", []
+
+
 def wait_for_jobs_page(page, timeout=25):
     """Waits for SmartFind's Angular table to finish loading rows or an empty state."""
     for _ in range(timeout):
@@ -877,40 +923,28 @@ def run_check(known_jobs):
                 STATE["last_result"] = "skipped (not on available jobs)"
                 return
 
-            state = wait_for_jobs_page(page)
-            time.sleep(2)
+            state, jobs = load_available_jobs(page, active_job_msgs)
 
             if state == "empty":
                 known_jobs.clear()
                 save_known_jobs(known_jobs)
                 STATE["last_result"] = "no jobs available"
                 CONSECUTIVE_ERRORS = 0
+                UNREADABLE_SCANS = 0
                 print("   📭 No jobs available.")
                 return
 
-            jobs = []
-            seen_in_scan = set()
-            for row in get_row_locators(page):
-                try:
-                    msg, date_str, duration = parse_row_to_clean_string(row)
-                except Exception:
-                    continue
-                if msg and msg not in seen_in_scan:
-                    seen_in_scan.add(msg)
-                    # Jobs already on your Active list are yours; don't alert or fight for them
-                    if msg in active_job_msgs:
-                        continue
-                    jobs.append({"msg": msg, "date": date_str, "duration": duration})
-
-            if not jobs:
+            if state == "stale":
                 UNREADABLE_SCANS += 1
+                STATE["last_result"] = "available jobs list did not load"
                 if UNREADABLE_SCANS <= 3 or UNREADABLE_SCANS % 20 == 0:
                     print_row_diagnostics(page, state)
                 if UNREADABLE_SCANS == 3:
                     send_push("⚠️ Bot can open the job page but is not reading any jobs. Check the Railway logs.",
                               title="Bot Warning")
-            else:
-                UNREADABLE_SCANS = 0
+                return
+
+            UNREADABLE_SCANS = 0
 
             new_jobs = [j for j in jobs if j["msg"] not in known_jobs]
             print(f"   📋 {len(jobs)} jobs on page, {len(new_jobs)} new")
