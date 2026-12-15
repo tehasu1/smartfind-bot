@@ -87,6 +87,7 @@ LOGIN_FAIL_COUNT = 0
 CONSECUTIVE_ERRORS = 0
 LAST_HEARTBEAT_DATE = None
 STATE = {"last_scan": "never", "last_result": "not run yet"}
+SCAN_LOCK = threading.Lock()
 
 # ==========================================
 # 🗄️ LIVE SETTINGS (Upstash Redis, or memory if not configured)
@@ -623,6 +624,10 @@ def wait_for_jobs_page(page, timeout=25):
 def run_check(known_jobs):
     global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS
 
+    if not SCAN_LOCK.acquire(blocking=False):
+        print("   ⏳ Previous scan still running; skipping overlapping start.")
+        return
+
     enforce_24h, notify_all, dynamic_blackouts = get_config()
     now = now_pacific()
 
@@ -638,6 +643,7 @@ def run_check(known_jobs):
 
     with sync_playwright() as p:
         browser = None
+        context = None
         try:
             browser = p.chromium.launch(
                 headless=True,
@@ -648,10 +654,12 @@ def run_check(known_jobs):
                     "--disable-dev-shm-usage",
                     "--disable-gpu",
                     "--disable-extensions",
+                    "--no-zygote",
+                    "--js-flags=--max-old-space-size=256",
                 ],
             )
             context = browser.new_context(
-                viewport={"width": 1920, "height": 1080},
+                viewport={"width": 1280, "height": 800},
                 user_agent=(
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -659,6 +667,7 @@ def run_check(known_jobs):
                 ),
             )
             page = context.new_page()
+            page.set_default_timeout(20000)
             page.on("dialog", lambda dialog: dialog.accept())
 
             # ---- Login ----
@@ -776,11 +785,17 @@ def run_check(known_jobs):
                           title="Bot Errors")
                 CONSECUTIVE_ERRORS = 0
         finally:
+            if context:
+                try:
+                    context.close()
+                except Exception:
+                    pass
             if browser:
                 try:
                     browser.close()
                 except Exception:
                     pass
+            SCAN_LOCK.release()
 
 
 # ==========================================
