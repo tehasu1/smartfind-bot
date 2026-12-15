@@ -344,8 +344,7 @@ def combat_skip_reason(job, blocked_dates, enforce_24h):
     if date_str in blocked_dates:
         return "blackout date"
     try:
-        if datetime.strptime(date_str, "%m/%d/%Y").weekday() == 1:
-            return "Tuesday"
+        datetime.strptime(date_str, "%m/%d/%Y")
     except ValueError:
         return "unreadable date"
     if not is_target_school(msg):
@@ -361,6 +360,14 @@ def combat_skip_reason(job, blocked_dates, enforce_24h):
     return None
 
 
+def get_row_locators(page):
+    """Returns table/list row locators across standard HTML tables and Angular tables."""
+    rows = page.locator("tbody tr").all()
+    if not rows:
+        rows = page.locator("tr, [role='row'], mat-row").all()
+    return rows
+
+
 def get_active_dates(page, dynamic_blackouts):
     """Dates you can't take: manual + dashboard blackouts + dates of jobs you already hold."""
     blocked = set(dynamic_blackouts) | set(MANUAL_BLACKOUT_DATES)
@@ -371,7 +378,13 @@ def get_active_dates(page, dynamic_blackouts):
         except Exception:
             print("   ⚠️ Active jobs page was slow; reading it anyway.")
         time.sleep(3)
-        found = set(re.findall(r"\d{2}/\d{2}/\d{4}", page.content()))
+        found = set()
+        for row in get_row_locators(page):
+            try:
+                if row.is_visible():
+                    found.update(re.findall(r"\d{2}/\d{2}/\d{4}", row.inner_text()))
+            except Exception:
+                continue
         from_page = len(found)
         blocked |= found
     except Exception as e:
@@ -385,17 +398,19 @@ def get_active_dates(page, dynamic_blackouts):
 def parse_row_to_clean_string(row_element):
     if not row_element.is_visible():
         return None, None, 0
-    text_list = row_element.inner_text().split("\n")
+    raw_text = row_element.inner_text()
+    text_list = raw_text.split("\n")
     clean_items = [item.strip() for item in text_list if item.strip()]
-    clean_items = [x for x in clean_items if x not in ["Decline", "Accept", "Details", "Select"]]
+    clean_items = [x for x in clean_items if x not in ["Decline", "Accept", "Details", "Select", "Apply"]]
     if not clean_items:
         return None, None, 0
     full_string = " ".join(clean_items)
-    if not re.search(r"\d", full_string):
-        return None, None, 0
 
+    # Must contain a real job date (MM/DD/YYYY) and not be the table header row
     date_match = re.search(r"\d{2}/\d{2}/\d{4}", full_string)
-    date_str = date_match.group(0) if date_match else "Unknown"
+    if not date_match:
+        return None, None, 0
+    date_str = date_match.group(0)
 
     time_matches = re.findall(r"\d{1,2}:\d{2}\s?[aApP][mM]", full_string)
     time_display = ""
@@ -419,7 +434,7 @@ def parse_row_to_clean_string(row_element):
     for x in clean_items:
         if date_str in x:
             continue
-        if x in time_matches:
+        if any(tm in x for tm in time_matches):
             continue
         if x in ["Wednesday", "Thursday", "Friday", "Monday", "Tuesday", "Saturday", "Sunday"]:
             continue
@@ -427,7 +442,7 @@ def parse_row_to_clean_string(row_element):
 
     formatted_msg = f"📅 {date_str}"
     if content_items:
-        formatted_msg += f" | 🏫 {content_items[-1]}"
+        formatted_msg += f" | 🏫 {' / '.join(content_items[:2])}"
     if time_display:
         formatted_msg += f" | ⏰ {time_display}"
 
@@ -437,7 +452,7 @@ def parse_row_to_clean_string(row_element):
 def find_row(page, msg):
     """Re-locates a job's row by its text, so we never click a row that shifted position."""
     try:
-        for row in page.locator("tr").all():
+        for row in get_row_locators(page):
             try:
                 row_msg, _, _ = parse_row_to_clean_string(row)
             except Exception:
@@ -460,7 +475,7 @@ def attempt_auto_accept(page, job_msg):
 
             try:
                 print(f"      👉 [Attempt {attempt}] Clicking Accept icon...")
-                accept_cell = row.locator("td").last
+                accept_cell = row.locator("td, [role='cell'], mat-cell").last
                 icon = accept_cell.locator("svg, i, span, img, a, button").first
                 if icon.is_visible():
                     icon.click(force=True, timeout=2000)
@@ -576,13 +591,15 @@ def ensure_available_jobs_page(page):
 
 
 def wait_for_jobs_page(page, timeout=25):
-    """Returns 'empty', 'rows', or 'unknown' once the jobs page has rendered."""
+    """Waits for SmartFind's Angular table to finish loading rows or an empty state."""
     for _ in range(timeout):
         try:
             text = page.locator("body").inner_text().lower()
-            if "there are no jobs available" in text:
+            if "there are no jobs available" in text or "no jobs found" in text:
                 return "empty"
-            if re.search(r"\d{2}/\d{2}/\d{4}", text):
+            # Strip the top profile expiration banner before checking for real job dates/times
+            body_without_header = re.sub(r"you have the following dates on your profile:.*?expires\.", "", text)
+            if re.search(r"\d{2}/\d{2}/\d{4}", body_without_header) and re.search(r"\d{1,2}:\d{2}\s?[ap]m", body_without_header):
                 return "rows"
         except Exception:
             pass
@@ -660,7 +677,7 @@ def run_check(known_jobs):
             # ---- Available jobs ----
             on_avail = ensure_available_jobs_page(page)
             state = wait_for_jobs_page(page)
-            time.sleep(3)
+            time.sleep(2)
 
             if not on_avail:
                 print(f"   ⚠️ Expected /jobs/available but ended up on {page.url}; skipping scan to avoid reading active jobs.")
@@ -677,7 +694,7 @@ def run_check(known_jobs):
 
             jobs = []
             seen_in_scan = set()
-            for row in page.locator("tr").all():
+            for row in get_row_locators(page):
                 try:
                     msg, date_str, duration = parse_row_to_clean_string(row)
                 except Exception:
@@ -687,7 +704,7 @@ def run_check(known_jobs):
                     jobs.append({"msg": msg, "date": date_str, "duration": duration})
 
             if not jobs:
-                body = page.locator("body").inner_text()[:300].replace("\n", " ")
+                body = page.locator("body").inner_text()[:350].replace("\n", " ")
                 print(f"   📄 No job rows found (page state: {state}). Page text: {body}")
 
             new_jobs = [j for j in jobs if j["msg"] not in known_jobs]
