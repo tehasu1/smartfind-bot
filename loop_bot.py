@@ -98,6 +98,7 @@ AUTO_ACCEPT_MAX_HOURS = 9.0
 
 LOGIN_FAIL_COUNT = 0
 CONSECUTIVE_ERRORS = 0
+UNREADABLE_SCANS = 0
 LAST_HEARTBEAT_DATE = None
 STATE = {"last_scan": "never", "last_result": "not run yet"}
 
@@ -374,11 +375,30 @@ def combat_skip_reason(job, blocked_dates, enforce_24h):
 
 
 def get_row_locators(page):
-    """Returns table/list row locators across standard HTML tables and Angular tables."""
-    rows = page.locator("tbody tr").all()
-    if not rows:
-        rows = page.locator("tr, [role='row'], mat-row").all()
-    return rows
+    """Every table row on the page (plain <tr> rows plus Angular-style rows)."""
+    return page.locator("tr, [role='row'], mat-row").all()
+
+
+def print_row_diagnostics(page, state):
+    """Prints what the page actually contains when no job rows could be read."""
+    try:
+        print(f"   📄 No job rows parsed (page state: {state}, url: {page.url})")
+        for label, sel in [("tr", "tr"), ("tbody tr", "tbody tr"),
+                           ("role=row", "[role='row']"), ("mat-row", "mat-row")]:
+            try:
+                print(f"      count {label}: {page.locator(sel).count()}")
+            except Exception:
+                pass
+        for i, row in enumerate(page.locator("tr").all()[:6]):
+            try:
+                txt = row.inner_text().replace("\n", " | ")[:140]
+                print(f"      tr[{i}] visible={row.is_visible()}: {txt}")
+            except Exception:
+                pass
+        body = page.locator("body").inner_text().replace("\n", " ")
+        print(f"      body[350:1100]: {body[350:1100]}")
+    except Exception as e:
+        print(f"   ⚠️ Diagnostics failed: {e}")
 
 
 def get_active_jobs_and_dates(page, dynamic_blackouts):
@@ -784,7 +804,7 @@ def wait_for_jobs_page(page, timeout=25):
 # 🚀 MAIN LOOP
 # ==========================================
 def run_check(known_jobs):
-    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS
+    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS, UNREADABLE_SCANS
 
     enforce_24h, notify_all, dynamic_blackouts = get_config()
     now = now_pacific()
@@ -883,8 +903,14 @@ def run_check(known_jobs):
                     jobs.append({"msg": msg, "date": date_str, "duration": duration})
 
             if not jobs:
-                body = page.locator("body").inner_text()[:350].replace("\n", " ")
-                print(f"   📄 No available job rows found (page state: {state}). Page text: {body}")
+                UNREADABLE_SCANS += 1
+                if UNREADABLE_SCANS <= 3 or UNREADABLE_SCANS % 20 == 0:
+                    print_row_diagnostics(page, state)
+                if UNREADABLE_SCANS == 3:
+                    send_push("⚠️ Bot can open the job page but is not reading any jobs. Check the Railway logs.",
+                              title="Bot Warning")
+            else:
+                UNREADABLE_SCANS = 0
 
             new_jobs = [j for j in jobs if j["msg"] not in known_jobs]
             print(f"   📋 {len(jobs)} jobs on page, {len(new_jobs)} new")
