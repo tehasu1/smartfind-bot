@@ -533,7 +533,7 @@ def parse_row_to_clean_string(row_element):
 
     formatted_msg = f"📅 {date_str}"
     if content_items:
-        formatted_msg += f" | 🏫 {' / '.join(content_items[:2])}"
+        formatted_msg += f" | 🏫 {' / '.join(content_items[:4])}"
     if time_display:
         formatted_msg += f" | ⏰ {time_display}"
 
