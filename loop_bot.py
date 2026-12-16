@@ -13,6 +13,7 @@ import ssl
 import json
 import time
 import secrets
+import signal
 import threading
 import http.client
 import urllib.parse
@@ -38,6 +39,57 @@ def now_pacific():
     if PACIFIC:
         return datetime.now(PACIFIC).replace(tzinfo=None)
     return datetime.utcnow() - timedelta(hours=8)
+
+
+# ==========================================
+# 🛠️ SELF-HEALING (browser crash recovery)
+# ==========================================
+def kill_leftover_browsers():
+    """Kills any Chromium processes left behind by a crashed scan (only call between scans)."""
+    killed = 0
+    me = os.getpid()
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) in (me, os.getppid()):
+            continue
+        try:
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                cmd = f.read().decode(errors="ignore")
+            if "chrome-linux" in cmd or "headless_shell" in cmd or "chromium" in cmd:
+                os.kill(int(entry), signal.SIGKILL)
+                killed += 1
+        except Exception:
+            continue
+    if killed:
+        print(f"   🧹 Cleaned up {killed} leftover browser process(es)")
+
+
+def reap_zombies():
+    """Clears finished child processes so they don't pile up (only call between scans)."""
+    try:
+        while True:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+            if pid == 0:
+                break
+    except ChildProcessError:
+        pass
+    except Exception:
+        pass
+
+
+def is_browser_crash(error):
+    text = str(error).lower()
+    return any(k in text for k in (
+        "crashed", "target closed", "browser has been closed",
+        "browser closed", "connection closed", "has been closed",
+    ))
+
+
+def restart_bot(reason):
+    """Exits the program so Railway starts a fresh copy."""
+    print(f"🔄 Restarting bot: {reason}")
+    send_push(f"🔄 Bot is restarting itself: {reason}", title="Bot Restart")
+    time.sleep(2)
+    os._exit(1)
 
 
 # ==========================================
@@ -99,6 +151,7 @@ AUTO_ACCEPT_MAX_HOURS = 9.0
 LOGIN_FAIL_COUNT = 0
 CONSECUTIVE_ERRORS = 0
 UNREADABLE_SCANS = 0
+CRASH_STREAK = 0
 LAST_HEARTBEAT_DATE = None
 STATE = {"last_scan": "never", "last_result": "not run yet"}
 
@@ -850,7 +903,7 @@ def wait_for_jobs_page(page, timeout=25):
 # 🚀 MAIN LOOP
 # ==========================================
 def run_check(known_jobs):
-    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS, UNREADABLE_SCANS
+    global LOGIN_FAIL_COUNT, LAST_HEARTBEAT_DATE, CONSECUTIVE_ERRORS, UNREADABLE_SCANS, CRASH_STREAK
 
     enforce_24h, notify_all, dynamic_blackouts = get_config()
     now = now_pacific()
@@ -871,7 +924,6 @@ def run_check(known_jobs):
         try:
             browser = p.chromium.launch(
                 headless=True,
-                channel="chromium",
                 args=[
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
@@ -904,6 +956,7 @@ def run_check(known_jobs):
                 return
 
             LOGIN_FAIL_COUNT = 0
+            CRASH_STREAK = 0
             try:
                 page.wait_for_load_state("networkidle", timeout=20000)
             except Exception:
@@ -997,6 +1050,15 @@ def run_check(known_jobs):
             print(f"❌ Global Error: {global_error}")
             STATE["last_result"] = "error (see logs)"
             CONSECUTIVE_ERRORS += 1
+            if is_browser_crash(global_error):
+                CRASH_STREAK += 1
+                print(f"   💥 Browser crash #{CRASH_STREAK} in a row")
+                if CRASH_STREAK >= 2:
+                    kill_leftover_browsers()
+                if CRASH_STREAK >= 3:
+                    restart_bot("browser keeps crashing")
+            else:
+                CRASH_STREAK = 0
             if CONSECUTIVE_ERRORS >= 5:
                 send_push(f"🔴 Bot has errored {CONSECUTIVE_ERRORS} scans in a row:\n{str(global_error)[:200]}",
                           title="Bot Errors")
@@ -1035,6 +1097,8 @@ def run_bot_loop():
     send_push("🤖 Bot started")
 
     while True:
+        kill_leftover_browsers()
+        reap_zombies()
         try:
             run_check(known_jobs)
         except Exception as e:
